@@ -1,0 +1,2 @@
+# No third-party dependencies are required.
+# The service runs on the Python 3.11 standard library.
