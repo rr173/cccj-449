@@ -14,6 +14,8 @@
 - **按学员实际练习分钟结算课费**：学期账期、固定单价与补助、老师在场区间整组登记/更正、
   家庭学期补助跨期再分配、每家庭每账期不可变原账单与当时依据、当前核定与费用变化对账、
   分次实收与引用原收款的原路退款及余额约束；
+- **学期中换班邀约**：参与班名额上限与统一切换分钟、家长按偏好申请、整组邀约/确认/作废、
+  满班成环互换、切换分钟统一进新班、按当时有效报名结算；
 - 用线程锁 + 原子 JSON 持久化保证两个站点并发确认时记录一致。
 
 没有外部服务、数据库或第三方 Python 依赖。
@@ -495,6 +497,18 @@ python3 examples/billing_demo.py --state /tmp/billing-demo-state.json
 | POST | `/api/billing/receipts` | 登记实收（等价 `kind=receipt`） |
 | POST | `/api/billing/refunds` | 登记原路退款（需 `source_payment_id`） |
 | GET | `/api/billing/events` | 计费审计事件流（`?kind=&family_id=`） |
+| GET | `/api/swap` | 换班子系统概览与计数 |
+| GET/POST | `/api/swap/sessions` | 换班活动列表/登记（参与班上限+切换分钟） |
+| GET | `/api/swap/sessions/{id}` | 活动详情（各班当前/切换后人数） |
+| GET | `/api/swap/sessions/{id}/roster` | 当前名单 + 切换后已确定名单 + 各组去向（`?at_minute=`） |
+| POST | `/api/swap/sessions/{id}/invitations` | 发出一组邀约（可选 `confirm_deadline_minute`） |
+| GET/POST | `/api/swap/applications` | 换班申请列表（`?session_id=&student_id=&status=`）/登记 |
+| GET | `/api/swap/applications/{id}` | 申请详情 |
+| POST | `/api/swap/applications/{id}/withdraw` | 撤回未受邀申请 |
+| GET | `/api/swap/invitations` | 邀约组列表（`?session_id=&status=`） |
+| GET | `/api/swap/invitations/{id}` | 邀约组详情（成员、去向、确认结果） |
+| POST | `/api/swap/invitations/{id}/respond` | 家长回应（`decision=accept|reject`） |
+| GET | `/api/swap/events` | 换班审计事件流（`?kind=&session_id=`） |
 
 不带 `/api` 前缀的 `/billing/...` 同样可用（与既有别名规则一致）。
 
@@ -577,6 +591,130 @@ curl ... "/api/billing/assessment?family_id=F-WANG"
   `attendance_added` / `stage_confirmation_changed` / `price_changed`，均带账单时与当前的
   区间/revision 对照及关联 `group_key`。
 
+## 学期中换班邀约（整组确认互换）
+
+服务在报名与结算模型之上增加学期中换班子系统（`music_scheduler/swap.py`）。
+中心一次只开放**一个**换班活动；所有时间仍是整数分钟，班位占用按
+左闭右开区间 `[valid_from, valid_until)` 判定。
+
+### 复跑示例（推荐先跑）
+
+```bash
+cd /workspace
+python3 examples/swap_demo.py
+# 或保留状态文件以便用 curl 复查：
+python3 examples/swap_demo.py --state /tmp/swap-demo-state.json
+```
+
+示例在进程内启动真实 HTTP 服务（临时状态、随机端口），用 HTTP 走完
+“两个满员钢琴班 + 一个有空位的长笛班 → 普通报名被容量拒绝 → 三份申请
+一次成组（满班成环互换 + 第二志愿）→ 一人拒绝整组作废、他人保留登记顺序
+→ 重启后续办 → 第二组成交、第三人重新申请成交 → 切换分钟拿到新点名名单
+→ 切换后补报原班出勤、跨切换区间只计有班位部分 → 出账/收款/更正/原路退款”
+的完整故事，共 67 项断言，退出码 0 表示全部通过。对应测试在
+`tests/test_swap.py`（含子进程复跑该示例）。
+
+### 业务规则（与实现一一对应）
+
+1. **活动登记**：`POST /api/swap/sessions` 登记参与班及各自名额上限
+   （`classes: [{course_id, capacity}]` 或 `{course_id: capacity}`）与统一的
+   `switch_minute`（必须晚于当前分钟）。登记时校验：每个参与班现有人数
+   （当前与切换分钟两个时点）不超过上限；同一学员在这些班里的有效班位区间
+   互不重叠（一人一个班位）。已有未切换的活动时拒绝再建
+   （`SWAP_SESSION_ACTIVE`）。切换之前各参与班保持开班，上限固定不可改。
+2. **换班申请**：`POST /api/swap/applications` 由家长为学员登记，从学员当前
+   持有班位的参与班（原班）换到一个或多个按偏好排列的参与班
+   （`preferences`，不得含原班、不得重复、须为参与班）。同一学员只保留一份
+   未办结申请（`pending`/`invited` 状态再申请返回
+   `SWAP_APPLICATION_PENDING`）；未受邀的申请可 `withdraw` 撤回后重新登记；
+   已成交（`fulfilled`）学员不得再申请——已成交的去向不会被新的邀约改写
+   （`SWAP_APPLICATION_FULFILLED`）。
+3. **普通报名**：仍可进入有名额的班，但活动开放期间报名参与班须通过
+   `billing_create_enrollment` 内的换班钩子校验：当前人数与切换分钟预留人数
+   均不超过上限（`SWAP_CAPACITY_EXCEEDED`），且学员不得在任一参与班已持有
+   班位（`SWAP_ONE_SEAT_PER_STUDENT`）。非参与班报名不受影响；切换分钟
+   之后活动结束，约束不再适用。
+4. **发邀选择**：`POST /api/swap/sessions/{id}/invitations` 从未受邀的有效
+   申请中精确选出能同时换班的最多学员（每人至多一个目标班；满班之间允许
+   成环互换）。并列时按申请登记顺序优先满足较早申请；人选仍相同，再按同一
+   顺序优先满足各自靠前的志愿。选择以最小费用流精确求解
+   （`select_swap_assignment`：超额递增整数权把三条优先级编码进同一个
+   目标函数，结果唯一确定）。可选 `confirm_deadline_minute`，缺省为切换
+   分钟；截止不得晚于切换分钟、不得早于当前（`SWAP_DEADLINE_INVALID`）。
+   无可成组申请返回 `SWAP_NO_FEASIBLE_GROUP`。
+5. **容量保全**：发布后每组的成员、去向、确认截止固定；可同时有几组待确认，
+   同一学员不会被两组占用（受邀申请即离开候选池）。记
+   `reserved(c) = 切换分钟在册人数 + Σ待确认组 max(0, 净迁入)`，发邀与普通
+   报名都保证 `reserved(c) ≤ 上限`：于是无论其他每组邀约随后独立成交还是
+   作废，名额都够用；待确认一组将来可能腾出的位子不计入他人可用名额，
+   只能供本组使用（组成环互换时组内自腾自占）。已成交组的腾位是确定的，
+   切换分钟起可被后续邀约使用。
+6. **确认与办结**：每位家长只能决定自己的邀约
+   （`POST /api/swap/invitations/{id}/respond` 按 `student_id` 回应，
+   可附 `family_id` 校验）。所有成员在截止前同意才整组办结：原班班位
+   持有至切换时刻，届时所有成员一起进入新班——实现上办结即为每位成员
+   写入“原班报名有效至切换分钟、新班报名自切换分钟起”的时间界报名记录，
+   任何时刻每名学员恰好占一个班位。有人拒绝或到截止仍未全员同意，整组
+   作废（`void_rejected`/`void_expired`），各家继续保有原班；拒绝者的申请
+   退出（`rejected`），其他未成交申请回到候选池并保留登记顺序，可参加下
+   一次邀约。拒绝/撤回后可重新登记新申请（登记顺序从新）。
+7. **教务查询**：`GET /api/swap/sessions/{id}/roster` 返回当前名单、切换后
+   的已确定名单（老师在约定时刻拿到的新点名名单，`?at_minute=` 可查任意
+   分钟）以及各组去向与确认结果；`GET /api/swap/invitations` 与
+   `/api/swap/events` 提供台账与审计事件流。
+8. **结算衔接**：以当时有效的班级报名为准——切换前按原班、从切换分钟起
+   按新班计算，仍与值班员确认的实际练习时间和老师登记的在场区间取交集。
+   补录或更正切换前的出勤仍可找到旧班的报名依据（旧报名记录保留且有效至
+   切换分钟）；跨切换分钟的在场区间只计各自有班位的部分。未成交的邀约不
+   产生新班计费资格（目标班报名记录尚不存在，登记出勤返回
+   `ENROLLMENT_MISSING`）。换班保留学员的家庭补助额与本人报名补助资格
+   （新报名记录继承 `subsidy_eligible`），新班采用该班单价和课程补助规则；
+   既有账单与收退款照常核对，换班写入 `enrollment_switched` 计费审计事件，
+   原账单快照中含报名有效期依据。
+9. **并发与请求号**：换班全部写操作必须带业务请求号（body `request_id`
+   或 `Idempotency-Key` 头），HTTP 层按 `方法+路径+请求号` 去重：重送返回
+   首次受理结果，同号换体返回 `409 IDEMPOTENCY_KEY_REUSED`。发邀、回应与
+   普通报名共用同一把可重入锁与同一份原子 JSON 状态——并发下整组结果与
+   班位不会被撕裂；状态落盘后重启可继续处理同一组（幂等记录同样持久化）。
+
+### 换班 HTTP 路由
+
+见上文“主要 HTTP 路由”表中的 `/api/swap/...` 各条。典型查询：
+
+```bash
+curl http://127.0.0.1:8080/api/swap/sessions/SWP-2026-1/roster
+curl "http://127.0.0.1:8080/api/swap/invitations?session_id=SWP-2026-1"
+curl "http://127.0.0.1:8080/api/swap/applications?status=pending"
+```
+
+### 手工 curl 走查（与示例脚本同流程）
+
+```bash
+# 1) 登记活动：两个满班 + 统一切换分钟
+curl -X POST .../api/swap/sessions -H 'Content-Type: application/json' \
+  -d '{"id":"SWP-1","switch_minute":1500,
+       "classes":[{"course_id":"C-A","capacity":2},{"course_id":"C-B","capacity":2}],
+       "request_id":"swp1"}'
+# 2) 家长申请：S1 A->B，S2 B->A（满班成环）
+curl -X POST .../api/swap/applications -H 'Content-Type: application/json' \
+  -d '{"student_id":"S1","preferences":["C-B"],"request_id":"app-s1"}'
+curl -X POST .../api/swap/applications -H 'Content-Type: application/json' \
+  -d '{"student_id":"S2","preferences":["C-A"],"request_id":"app-s2"}'
+# 3) 教务发邀（截止 1490 <= 切换 1500）
+curl -X POST .../api/swap/sessions/SWP-1/invitations -H 'Content-Type: application/json' \
+  -d '{"confirm_deadline_minute":1490,"request_id":"issue-1"}'
+# 4) 两位家长各自同意 -> 整组办结，切换分钟一起进新班
+curl -X POST .../api/swap/invitations/<组号>/respond -H 'Content-Type: application/json' \
+  -d '{"student_id":"S1","decision":"accept","request_id":"r-s1"}'
+curl -X POST .../api/swap/invitations/<组号>/respond -H 'Content-Type: application/json' \
+  -d '{"student_id":"S2","decision":"accept","request_id":"r-s2"}'
+# 5) 教务查名单；切换后补报原班出勤照常结算
+curl .../api/swap/sessions/SWP-1/roster
+curl -X POST .../api/billing/attendance -H 'Content-Type: application/json' \
+  -d '{"student_id":"S1","course_id":"C-A","phase_index":0,
+       "intervals":[{"start":1000,"end":1500}],"request_id":"att-s1-old"}'
+```
+
 ## 求解器说明
 
 `scheduler.py` 使用确定性的回溯 CSP 搜索：
@@ -611,7 +749,9 @@ curl ... "/api/billing/assessment?family_id=F-WANG"
   重启后可继续办理配送与开课确认；
 - 课费结算的账期、家庭/学员/报名/单价、出勤组及更正历史、原账单快照、收退款与
   计费审计事件同样保存在状态文件（`billing_*` 键），重启后可继续办账；
-- `request_id` / `Idempotency-Key` 用于并发重试去重（计费写操作强制携带业务请求号）；
+- 换班活动、申请、邀约组（含确认/作废事实）与换班审计事件保存在状态文件
+  （`swap_*` 键），重启后可继续处理同一组；
+- `request_id` / `Idempotency-Key` 用于并发重试去重（计费与换班写操作强制携带业务请求号）；
 - 门版本号支持 `expected_version` 乐观冲突检测。
 
 ## 安全边界

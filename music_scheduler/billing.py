@@ -145,6 +145,24 @@ def enrollment_key(student_id: str, course_id: str) -> str:
     return f"{student_id}::{course_id}"
 
 
+def enrollment_periods(enrollment: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalized seat-holding periods of an enrollment record.
+
+    A student may hold a seat in the same class during several disjoint
+    windows (e.g. swapped out and later back in across two swap campaigns),
+    so swap-touched records carry ``validity_periods``.  Plain records only
+    have the scalar ``valid_from_minute``/``valid_until_minute`` bounds.
+    Returns ``[{"valid_from_minute": int|None, "valid_until_minute": int|None}]``.
+    """
+    raw = enrollment.get("validity_periods")
+    if raw is not None:
+        return [{"valid_from_minute": p.get("valid_from_minute"),
+                 "valid_until_minute": p.get("valid_until_minute")}
+                for p in raw]
+    return [{"valid_from_minute": enrollment.get("valid_from_minute"),
+             "valid_until_minute": enrollment.get("valid_until_minute")}]
+
+
 def attendance_key(student_id: str, course_id: str, phase_index: int) -> str:
     return f"{student_id}::{course_id}::phase{int(phase_index)}"
 
@@ -229,6 +247,11 @@ def compute_ledger(state: dict[str, Any]) -> dict[str, Any]:
             skipped.append({"group_key": group_key, "reason": "ENROLLMENT_MISSING",
                             "student_id": student_id, "course_id": course_id})
             continue
+        # Settlement follows the enrollment effective at each minute: swap
+        # campaigns materialize time-bounded enrollments (original class
+        # until the switch minute, new class from the switch minute), so
+        # presence only bills while the student actually holds a seat.
+        seat_periods = enrollment_periods(enrollment)
         price = price_book.get(course_id)
         if price is None:
             skipped.append({"group_key": group_key, "reason": "PRICE_NOT_REGISTERED",
@@ -250,8 +273,13 @@ def compute_ledger(state: dict[str, Any]) -> dict[str, Any]:
         for segment in union:
             low = max(segment["start"], int(stage["started_at"]))
             high = min(segment["end"], int(stage["ended_at"]))
-            if high > low:
-                clipped.append((low, high))
+            for seat in seat_periods:
+                seat_from = seat["valid_from_minute"]
+                seat_until = seat["valid_until_minute"]
+                piece_low = low if seat_from is None else max(low, int(seat_from))
+                piece_high = high if seat_until is None else min(high, int(seat_until))
+                if piece_high > piece_low:
+                    clipped.append((piece_low, piece_high))
 
         clipped_minutes = sum(high - low for low, high in clipped)
         billed_minutes = 0
@@ -307,6 +335,7 @@ def compute_ledger(state: dict[str, Any]) -> dict[str, Any]:
             "union_intervals": union,
             "stage_start": stage["started_at"],
             "stage_end": stage["ended_at"],
+            "enrollment_validity_periods": copy.deepcopy(seat_periods),
             "clipped_minutes": clipped_minutes,
             "billed_minutes": billed_minutes,
             "outside_period_minutes": clipped_minutes - billed_minutes,
@@ -620,6 +649,16 @@ class BillingMixin:
 
     # ------------------------------------------------------------ enrollments
 
+    def _swap_check_enrollment_locked(self, student_id: str,
+                                      course_id: str) -> None:
+        """Hook point for the swap subsystem (see swap.py).
+
+        The base billing books place no capacity limits on enrollment; the
+        SwapMixin overrides this to enforce participating-class capacities
+        and the one-seat-per-student rule while a swap campaign is open.
+        """
+        return None
+
     def billing_list_enrollments(self) -> dict[str, Any]:
         with self.lock:
             enrollments = sorted(self.state["billing_enrollments"].values(),
@@ -641,6 +680,9 @@ class BillingMixin:
                 raise Conflict("ENROLLMENT_EXISTS",
                                f"student {student_id} is already enrolled in course {course_id}",
                                {"enrollment_key": key})
+            # An open swap campaign constrains ordinary enrollment into its
+            # participating classes (capacity + one seat per student).
+            self._swap_check_enrollment_locked(student_id, course_id)
             enrollment = {
                 "key": key,
                 "student_id": student_id,
@@ -649,6 +691,8 @@ class BillingMixin:
                                              "subsidy_eligible", default=True),
                 "enrolled_at_minute": self.now_minute(
                     payload.get("enrolled_at_minute", payload.get("at_minute"))),
+                "valid_from_minute": None,
+                "valid_until_minute": None,
                 "note": payload.get("note", ""),
                 "request_id": request_id,
             }
@@ -1013,6 +1057,8 @@ class BillingMixin:
                 group = self.state["billing_attendance"][group_key]
                 stage = resolve_stage(self.state, str(group["course_id"]),
                                       int(group["phase_index"]))
+                enrollment = self.state["billing_enrollments"].get(
+                    enrollment_key(str(group["student_id"]), str(group["course_id"])))
                 evidence.append({
                     "group_key": group_key,
                     "student_id": group["student_id"],
@@ -1023,6 +1069,12 @@ class BillingMixin:
                     "union_intervals": copy.deepcopy(
                         merge_intervals(group.get("intervals") or [])),
                     "stage": copy.deepcopy(stage),
+                    "enrollment": {
+                        "validity_periods": copy.deepcopy(
+                            enrollment_periods(enrollment)),
+                        "subsidy_eligible": bool(enrollment.get("subsidy_eligible", True)),
+                        "swap": copy.deepcopy(enrollment.get("swap")),
+                    } if enrollment is not None else None,
                     "station_id": group.get("station_id"),
                     "last_request_id": group.get("last_request_id"),
                 })

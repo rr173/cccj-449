@@ -17,6 +17,7 @@ from .errors import ApiError, BadRequest, Conflict, NotFound
 from .logistics import (equipment_availability, normalize_equipment_payload,
                         normalize_route_payload, phase_mobile_type, route_key)
 from .rational_utils import canonical_fraction, parse_int
+from .swap import SWAP_STATE_KEYS, SwapMixin
 from .time_utils import parse_minute
 from .scheduler import build_fixed_segments, solve_schedule
 
@@ -59,10 +60,13 @@ def default_state() -> dict[str, Any]:
         **{key: {} for key in BILLING_STATE_KEYS if key != "billing_events"},
         "billing_events": [],
         "billing_price_changes": [],
+        # Mid-term class-swap invitations (see swap.py).
+        **{key: {} for key in SWAP_STATE_KEYS if key != "swap_events"},
+        "swap_events": [],
     }
 
 
-class Service(BillingMixin):
+class Service(SwapMixin, BillingMixin):
     """All state mutations pass through one re-entrant lock.
 
     The HTTP layer is threaded; this lock gives the two station confirmations

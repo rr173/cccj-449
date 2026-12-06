@@ -73,6 +73,19 @@ API_CATALOG = {
         "POST /api/billing/receipts",
         "POST /api/billing/refunds",
         "GET  /api/billing/events",
+        # Mid-term class-swap invitations (music_scheduler/swap.py)
+        "GET  /api/swap",
+        "GET/POST /api/swap/sessions",
+        "GET  /api/swap/sessions/{session_id}",
+        "GET  /api/swap/sessions/{session_id}/roster",
+        "POST /api/swap/sessions/{session_id}/invitations",
+        "GET/POST /api/swap/applications",
+        "GET  /api/swap/applications/{application_id}",
+        "POST /api/swap/applications/{application_id}/withdraw",
+        "GET  /api/swap/invitations",
+        "GET  /api/swap/invitations/{group_id}",
+        "POST /api/swap/invitations/{group_id}/respond",
+        "GET  /api/swap/events",
     ],
     "time_model": "All minute fields are integer minutes; use /api/clock for deterministic simulation.",
     "noise_model": "Energy levels are integers; directed transfer coefficients are exact rationals.",
@@ -86,6 +99,14 @@ API_CATALOG = {
         "Integer fen; half-open [start,end) minutes; family subsidy allocated "
         "semester-wide in (start,course,phase,student) order; one immutable "
         "original bill per family/period; receipts/refunds settled per period."
+    ),
+    "swap_model": (
+        "One mid-term swap campaign at a time: participating classes with "
+        "fixed capacities and one switch minute; parents file one pending "
+        "application per student; each invitation batch selects the largest "
+        "simultaneously swappable set (registration order, then preference "
+        "order; ring swaps allowed); a group closes only when every member "
+        "agrees before its deadline and moves everyone at the switch minute."
     ),
 }
 
@@ -202,6 +223,7 @@ def dispatch(service: Service, method: str, path: str,
             "scheduling", "compliance-reports", "reports", "violations",
             "clock", "demo", "acoustic-links", "room-pairs", "relocations",
             "solve", "billing", "equipment", "deliveries", "transport-routes",
+            "swap",
         }:
             path = "/api" + path
 
@@ -461,6 +483,49 @@ def dispatch(service: Service, method: str, path: str,
 
     if path == "/api/billing/events" and method == "GET":
         return service.billing_list_events(query)
+
+    # ------------------------------------- mid-term class-swap invitations
+    if path == "/api/swap" and method == "GET":
+        return service.swap_overview()
+
+    if path == "/api/swap/sessions":
+        if method == "GET":
+            return service.swap_list_sessions()
+        if method == "POST":
+            return service.swap_create_session(payload)
+    match = re.fullmatch(r"/api/swap/sessions/([^/]+)/roster", path)
+    if match and method == "GET":
+        return service.swap_session_roster(match.group(1), query)
+    match = re.fullmatch(r"/api/swap/sessions/([^/]+)/invitations", path)
+    if match and method == "POST":
+        return service.swap_issue_invitations(match.group(1), payload)
+    match = re.fullmatch(r"/api/swap/sessions/([^/]+)", path)
+    if match and method == "GET":
+        return service.swap_get_session(match.group(1))
+
+    if path == "/api/swap/applications":
+        if method == "GET":
+            return service.swap_list_applications(query)
+        if method == "POST":
+            return service.swap_create_application(payload)
+    match = re.fullmatch(r"/api/swap/applications/([^/]+)/withdraw", path)
+    if match and method == "POST":
+        return service.swap_withdraw_application(match.group(1), payload)
+    match = re.fullmatch(r"/api/swap/applications/([^/]+)", path)
+    if match and method == "GET":
+        return service.swap_get_application(match.group(1))
+
+    if path == "/api/swap/invitations" and method == "GET":
+        return service.swap_list_invitations(query)
+    match = re.fullmatch(r"/api/swap/invitations/([^/]+)/respond", path)
+    if match and method == "POST":
+        return service.swap_respond_invitation(match.group(1), payload)
+    match = re.fullmatch(r"/api/swap/invitations/([^/]+)", path)
+    if match and method == "GET":
+        return service.swap_get_invitation(match.group(1))
+
+    if path == "/api/swap/events" and method == "GET":
+        return service.swap_list_events(query)
 
     raise ApiError(404, "ROUTE_NOT_FOUND", f"no route for {method} {path}",
                    {"method": method, "path": path, "catalog": API_CATALOG["endpoints"]})
