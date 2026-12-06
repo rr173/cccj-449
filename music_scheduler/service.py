@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .acoustic import AcousticModel, evaluate_noise
+from .billing import BILLING_STATE_KEYS, BillingMixin
 from .errors import ApiError, BadRequest, Conflict, NotFound
 from .rational_utils import canonical_fraction, parse_int
 from .time_utils import parse_minute
@@ -46,10 +47,14 @@ def default_state() -> dict[str, Any]:
         "idempotency": {},
         "latest_executable_plan_id": None,
         "latest_solve_id": None,
+        # Semester fee settlement (see billing.py).
+        **{key: {} for key in BILLING_STATE_KEYS if key != "billing_events"},
+        "billing_events": [],
+        "billing_price_changes": [],
     }
 
 
-class Service:
+class Service(BillingMixin):
     """All state mutations pass through one re-entrant lock.
 
     The HTTP layer is threaded; this lock gives the two station confirmations

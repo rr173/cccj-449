@@ -46,9 +46,32 @@ API_CATALOG = {
         "GET /api/plans/{plan_id}",
         "POST /api/plans/{plan_id}/validate",
         "GET /api/relocations/required",
+        # Semester fee settlement (music_scheduler/billing.py)
+        "GET  /api/billing",
+        "GET/POST /api/billing/periods",
+        "GET/POST /api/billing/families",
+        "GET/POST /api/billing/students",
+        "GET/POST /api/billing/enrollments",
+        "GET/POST /api/billing/price-book",
+        "GET/POST /api/billing/attendance",
+        "GET  /api/billing/assessment",
+        "GET  /api/billing/ledger",
+        "GET/POST /api/billing/bills",
+        "POST /api/billing/bills/issue",
+        "GET  /api/billing/bills/{bill_id}",
+        "GET  /api/billing/bills/{bill_id}/reconciliation",
+        "GET/POST /api/billing/payments",
+        "POST /api/billing/receipts",
+        "POST /api/billing/refunds",
+        "GET  /api/billing/events",
     ],
     "time_model": "All minute fields are integer minutes; use /api/clock for deterministic simulation.",
     "noise_model": "Energy levels are integers; directed transfer coefficients are exact rationals.",
+    "billing_model": (
+        "Integer fen; half-open [start,end) minutes; family subsidy allocated "
+        "semester-wide in (start,course,phase,student) order; one immutable "
+        "original bill per family/period; receipts/refunds settled per period."
+    ),
 }
 
 
@@ -126,6 +149,11 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
                 key = self.headers.get("Idempotency-Key")
                 if not key and isinstance(payload, dict) and payload.get("request_id"):
                     key = f"request-id:{payload['request_id']}"
+                # Billing writes require a business request number in the
+                # domain payload; an Idempotency-Key header is accepted as it.
+                if (key and isinstance(payload, dict)
+                        and method == "POST" and not payload.get("request_id")):
+                    payload["request_id"] = key
                 cache_key = f"{method} {path}::{key}" if key else None
 
                 def action() -> Any:
@@ -158,7 +186,7 @@ def dispatch(service: Service, method: str, path: str,
             "courses", "classes", "rooms", "doors", "plans", "schedule",
             "scheduling", "compliance-reports", "reports", "violations",
             "clock", "demo", "acoustic-links", "room-pairs", "relocations",
-            "solve",
+            "solve", "billing",
         }:
             path = "/api" + path
 
@@ -312,6 +340,82 @@ def dispatch(service: Service, method: str, path: str,
             "relocation_advice": plan.get("relocation_advice", []),
             "existing_violations": plan.get("existing_violations", []),
         }
+
+    # ------------------------------------------------- billing / settlement
+    if path == "/api/billing" and method == "GET":
+        return service.billing_overview()
+
+    if path == "/api/billing/periods":
+        if method == "GET":
+            return service.billing_list_periods()
+        if method == "POST":
+            return service.billing_create_period(payload)
+
+    if path == "/api/billing/families":
+        if method == "GET":
+            return service.billing_list_families()
+        if method == "POST":
+            return service.billing_create_family(payload)
+    match = re.fullmatch(r"/api/billing/families/([^/]+)", path)
+    if match and method == "GET":
+        return service.billing_get_family(match.group(1))
+
+    if path == "/api/billing/students":
+        if method == "GET":
+            return service.billing_list_students(query)
+        if method == "POST":
+            return service.billing_create_student(payload)
+
+    if path == "/api/billing/enrollments":
+        if method == "GET":
+            return service.billing_list_enrollments()
+        if method == "POST":
+            return service.billing_create_enrollment(payload)
+
+    if path in {"/api/billing/price-book", "/api/billing/course-prices"}:
+        if method == "GET":
+            return service.billing_list_price_book()
+        if method == "POST":
+            return service.billing_upsert_price(payload)
+
+    if path == "/api/billing/attendance":
+        if method == "GET":
+            return service.billing_list_attendance(query)
+        if method == "POST":
+            return service.billing_upsert_attendance(payload)
+
+    if path == "/api/billing/assessment" and method == "GET":
+        return service.billing_assessment(query)
+    if path == "/api/billing/ledger" and method == "GET":
+        return service.billing_ledger(query)
+
+    if path == "/api/billing/bills":
+        if method == "GET":
+            return service.billing_list_bills(query)
+        if method == "POST":
+            # REST-ish alias: creating a bill in the collection issues it.
+            return service.billing_issue_bill(payload)
+    if path == "/api/billing/bills/issue" and method == "POST":
+        return service.billing_issue_bill(payload)
+    match = re.fullmatch(r"/api/billing/bills/([^/]+)/reconciliation", path)
+    if match and method == "GET":
+        return service.billing_reconcile_bill(match.group(1))
+    match = re.fullmatch(r"/api/billing/bills/([^/]+)", path)
+    if match and method == "GET":
+        return service.billing_get_bill(match.group(1))
+
+    if path == "/api/billing/payments":
+        if method == "GET":
+            return service.billing_list_payments(query)
+        if method == "POST":
+            return service.billing_register_payment(payload)
+    if path == "/api/billing/receipts" and method == "POST":
+        return service.billing_register_receipt(payload)
+    if path == "/api/billing/refunds" and method == "POST":
+        return service.billing_register_refund(payload)
+
+    if path == "/api/billing/events" and method == "GET":
+        return service.billing_list_events(query)
 
     raise ApiError(404, "ROUTE_NOT_FOUND", f"no route for {method} {path}",
                    {"method": method, "path": path, "catalog": API_CATALOG["endpoints"]})

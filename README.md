@@ -8,6 +8,9 @@
 - 锚定值班员已确认的实际开课、转场、下课记录；
 - 在教室管理员提交新实测隔音报告后，作废旧的未开始排法、保留并展示既有违规时段；
 - 返回可执行新方案，或返回无方案原因、需要换房的正在进行课程与候选房间；
+- **按学员实际练习分钟结算课费**：学期账期、固定单价与补助、老师在场区间整组登记/更正、
+  家庭学期补助跨期再分配、每家庭每账期不可变原账单与当时依据、当前核定与费用变化对账、
+  分次实收与引用原收款的原路退款及余额约束；
 - 用线程锁 + 原子 JSON 持久化保证两个站点并发确认时记录一致。
 
 没有外部服务、数据库或第三方 Python 依赖。
@@ -317,6 +320,176 @@ curl -X POST http://127.0.0.1:8080/api/demo/seed \
 实际确认还有 `/api/classes/{id}/start|transition|end` 别名，以及
 `/api/courses/{id}/start|transition|end` 别名。
 
+## 课费结算（按学员实际练习分钟）
+
+服务在排课/确认模型之上增加了完整的学期课费结算子系统（`music_scheduler/billing.py`），
+全部金额使用**整数分**（单价为正整数），全部时间使用**整数分钟**与左闭右开区间
+`[start, end)`，不使用浮点数记账。
+
+### 复跑示例（推荐先跑）
+
+```bash
+cd /workspace
+python3 examples/billing_demo.py
+# 或保留状态文件以便用 curl 复查：
+python3 examples/billing_demo.py --state /tmp/billing-demo-state.json
+```
+
+示例在进程内启动真实 HTTP 服务（临时状态、随机端口），用 HTTP 走完
+“两期账单 → 收清 → 重启 → 更正前一期出勤 → 第二期因补助跨期再分配出现退款余额
+→ 原路退款结清 → 约束拒绝与请求号幂等”的完整故事，共 39 项断言，退出码 0 表示全部通过。
+对应测试在 `tests/test_billing.py`（含 `tests/test_billing.ExampleScriptTests` 会子进程复跑该示例）。
+
+### 业务规则（与实现一一对应）
+
+1. **学期账期**：`billing_periods` 是若干互不重叠的 `[start, end)` 区间；重叠登记返回
+   `PERIOD_OVERLAPS`。
+2. **开学固定登记**：
+   - `price-book`：每门课程的每分钟单价 `unit_price_cents`（正整数分）与是否可享补助
+     `subsidy_eligible`；之后更新会保留 `billing_price_changes` 版本历史；
+   - `families`：家庭与整个学期共用的补助额 `subsidy_cents`（非负整数分，可为 0）；
+   - `students`：学员及其归属家庭；
+   - `enrollments`：学员报名课程（可选 `subsidy_eligible=false` 对单个报名取消补助资格）。
+3. **阶段事实**：计费阶段必须存在值班员确认的开始与结束（`phase_actuals` 的
+   `started_at`/`ended_at`；`confirm-transition` 会把前一阶段在边界置为已结束）。
+   只有开始没有结束的阶段视为待确认，暂不计费（对账/评估里给出
+   `STAGE_END_NOT_CONFIRMED` 等跳过原因）。
+4. **在场区间组**：`POST /api/billing/attendance` 按
+   `(student_id, course_id, phase_index)` 登记**一整组**区间；同一自然键再次写入即
+   整组更正（`revision` 递增并保留 `history`）；`intervals: []` 表示撤回出勤。
+   计费用量 = 登记区间**并集** ∩ 该阶段实际起止 `[started_at, ended_at)`，
+   再按账期边界切分；落在所有账期之外的分钟不计费（`coverage.outside_period_minutes`）。
+5. **补助分配（学期、家庭全局）**：符合补助条件的收费片段按
+   `(start 升序, course_id 升序, phase_index 升序, student_id 升序)` 排序；
+   每片段抵扣 `min(家庭剩余补助, 片段课费)`，课费扣除补助后为应收。更正出勤后整学期
+   重新分配，补助可以在账期之间移动——这正是“前一期更正 → 第二期产生退款余额”的机制。
+6. **原账单**：账期结束（业务时钟 `now >= period.end`）后，可为每个家庭×账期出具
+   **一张不可变原账单**（重复出具返回 `BILL_ALREADY_ISSUED`）。账单快照包含当期片段、
+   全局补助分配轨迹 `subsidy_allocation`、当时出勤区间/阶段跨度/价格/各组 revision 等
+   全部依据；之后的任何更正都不会改写原账单。
+7. **当前核定与对账**：`GET /api/billing/assessment` 按当前证据重新核定所有家庭×账期；
+   `GET /api/billing/bills/{id}/reconciliation` 返回原账单快照、当前合计、差值
+   （分钟/原价/补助/核定课费）、关联出勤与价格变化清单（家庭范围，因此前一期的更正会
+   出现在第二期账单的 `changes` 里）、收退款汇总与当前余额。
+8. **收退款（各期分别结算）**：只能对**已出账**的家庭×账期登记款项。
+   - `balance = 当前核定课费 − 净实收（收款 − 退款）`；
+   - `kind=receipt`：仅当 `balance > 0`，单笔金额不得超过当时余额（否则
+     `PAYMENT_EXCEEDS_RECEIVABLE` / `NO_RECEIVABLE_BALANCE`）；
+   - `kind=refund`：必须 `source_payment_id` 引用**同一家庭同一期**的一笔原收款；
+     仅当 `balance < 0`，单笔退款不得超过当时应退 `−balance`
+     （`REFUND_EXCEEDS_REFUNDABLE` / `NO_REFUNDABLE_BALANCE`）；
+   - 累计向同一原收款退款不得超过该笔实收（`REFUND_EXCEEDS_SOURCE_RECEIPT`）；
+   - 更正出勤保留已发生的收退款与原账单；余额可以由应收反转为应退，再按规则退款结清。
+9. **并发与请求号**：所有写操作必须带业务请求号（body `request_id`，或
+   `Idempotency-Key` 头）。HTTP 层按 `方法+路径+请求号` 去重：相同请求重送返回首次
+   受理结果；同号更换请求体返回 `409 IDEMPOTENCY_KEY_REUSED`。所有计费变更与排课确认
+   共用同一把可重入锁和同一份原子 JSON 状态，校验—计算—写入在一个完整业务状态内完成；
+   状态文件落盘后重启可继续办账（幂等记录也持久化）。
+
+### 计费 HTTP 路由
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/billing` | 计费子系统概览与计数 |
+| GET/POST | `/api/billing/periods` | 账期列表/登记不重叠账期 |
+| GET/POST | `/api/billing/families` | 家庭列表/登记（含学期补助额） |
+| GET | `/api/billing/families/{family_id}` | 家庭 + 两期评估 + 账单摘要 + 收退款 |
+| GET/POST | `/api/billing/students` | 学员列表（`?family_id=`）/登记归属家庭 |
+| GET/POST | `/api/billing/enrollments` | 报名列表/登记学员-课程 |
+| GET/POST | `/api/billing/price-book` | 课程每分钟单价与补助资格（别名 `/api/billing/course-prices`） |
+| GET/POST | `/api/billing/attendance` | 出勤组查询（`?student_id=&course_id=&phase_index=`）/整组登记更正 |
+| GET | `/api/billing/assessment` | 当前全量重新核定（`?family_id=&period_id=`） |
+| GET | `/api/billing/ledger?family_id=&period_id=` | 单家庭单期台账（原账单+当前+款项+余额） |
+| GET/POST | `/api/billing/bills` | 账单列表（过滤） |
+| POST | `/api/billing/bills/issue` | 账期结束后出具原账单 |
+| GET | `/api/billing/bills/{bill_id}` | 原账单完整快照与当时依据 |
+| GET | `/api/billing/bills/{bill_id}/reconciliation` | 原账单 vs 当前核定、费用变化与关联出勤 |
+| GET/POST | `/api/billing/payments` | 收退款列表/登记（body `kind=receipt|refund`） |
+| POST | `/api/billing/receipts` | 登记实收（等价 `kind=receipt`） |
+| POST | `/api/billing/refunds` | 登记原路退款（需 `source_payment_id`） |
+| GET | `/api/billing/events` | 计费审计事件流（`?kind=&family_id=`） |
+
+不带 `/api` 前缀的 `/billing/...` 同样可用（与既有别名规则一致）。
+
+### 手工 curl 走查（数字与示例脚本一致）
+
+```bash
+# 0) 可选：固定模拟时钟，便于复现
+curl -X POST http://127.0.0.1:8080/api/clock -H 'Content-Type: application/json' -d '{"now":990}'
+
+# 1) 房间/课程沿用既有接口（此处省略 /api/rooms 与 /api/courses，详见上文工作流）
+# 2) 两个账期、家庭补助 500 分、学员、报名、单价 10 分/分钟且可补助
+curl -X POST .../api/billing/periods -H 'Content-Type: application/json' \
+  -d '{"id":"P1","start":1000,"end":1060,"request_id":"p1"}'
+curl -X POST .../api/billing/periods -H 'Content-Type: application/json' \
+  -d '{"id":"P2","start":1060,"end":1120,"request_id":"p2"}'
+curl -X POST .../api/billing/families -H 'Content-Type: application/json' \
+  -d '{"id":"F-WANG","name":"王家庭","subsidy_cents":500,"request_id":"f"}'
+curl -X POST .../api/billing/students -H 'Content-Type: application/json' \
+  -d '{"id":"S-MING","name":"王小明","family_id":"F-WANG","request_id":"s"}'
+curl -X POST .../api/billing/enrollments -H 'Content-Type: application/json' \
+  -d '{"student_id":"S-MING","course_id":"C-PIANO","request_id":"e1"}'
+curl -X POST .../api/billing/enrollments -H 'Content-Type: application/json' \
+  -d '{"student_id":"S-MING","course_id":"C-VIOLIN","request_id":"e2"}'
+curl -X POST .../api/billing/price-book -H 'Content-Type: application/json' \
+  -d '{"course_id":"C-PIANO","unit_price_cents":10,"subsidy_eligible":true,"request_id":"pr1"}'
+curl -X POST .../api/billing/price-book -H 'Content-Type: application/json' \
+  -d '{"course_id":"C-VIOLIN","unit_price_cents":10,"subsidy_eligible":true,"request_id":"pr2"}'
+
+# 3) 值班员确认两阶段起止（详见第 4/5 节），老师登记 60+60 分钟在场区间
+curl -X POST .../api/billing/attendance -H 'Content-Type: application/json' \
+  -d '{"student_id":"S-MING","course_id":"C-PIANO","phase_index":0,
+       "intervals":[{"start":1000,"end":1060}],"request_id":"a1"}'
+curl -X POST .../api/billing/attendance -H 'Content-Type: application/json' \
+  -d '{"student_id":"S-MING","course_id":"C-VIOLIN","phase_index":0,
+       "intervals":[{"start":1060,"end":1120}],"request_id":"a2"}'
+
+# 4) 时钟过账期结束点，出两张原账单：P1 应收 100 分（补助 500），P2 应收 600 分（补助 0）
+curl -X POST .../api/clock -H 'Content-Type: application/json' -d '{"now":1125}'
+curl -X POST .../api/billing/bills/issue -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P1","request_id":"b1"}'
+curl -X POST .../api/billing/bills/issue -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P2","request_id":"b2"}'
+
+# 5) 两期分别收清 100 / 600 分
+curl -X POST .../api/billing/payments -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P1","kind":"receipt","amount_cents":100,
+       "id":"RCP-P1-1","request_id":"pay1"}'
+curl -X POST .../api/billing/payments -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P2","kind":"receipt","amount_cents":600,
+       "id":"RCP-P2-1","request_id":"pay2"}'
+
+# 6) 前一期更正为 30 分钟：P1 只占用 300 分补助，200 分移到 P2，
+#    P2 当前核定 600 -> 400，已收 600 -> 余额 -200（应退）
+curl -X POST .../api/billing/attendance -H 'Content-Type: application/json' \
+  -d '{"student_id":"S-MING","course_id":"C-PIANO","phase_index":0,
+       "intervals":[{"start":1000,"end":1030}],"request_id":"a1-v2"}'
+curl ... /api/billing/bills/<P2_BILL_ID>/reconciliation
+
+# 7) 引用同期原收款原路退款 200（P2）与 100（P1），两期结清
+curl -X POST .../api/billing/refunds -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P2","amount_cents":200,
+       "source_payment_id":"RCP-P2-1","request_id":"r2"}'
+curl -X POST .../api/billing/refunds -H 'Content-Type: application/json' \
+  -d '{"family_id":"F-WANG","period_id":"P1","amount_cents":100,
+       "source_payment_id":"RCP-P1-1","request_id":"r1"}'
+
+# 8) 财务核对同一家庭两期全景
+curl ... "/api/billing/families/F-WANG"
+curl ... "/api/billing/assessment?family_id=F-WANG"
+```
+
+### 结果字段速查
+
+- 评估行（assessment/ledger/reconciliation.current_totals）：`minutes`、`fragment_count`、
+  `gross_cents`（原价合计）、`subsidy_cents`（补助）、`net_cents`（当前核定课费）、
+  `fragments`（逐片段：起止、分钟、单价、课费、抵扣补助、排序依据）。
+- 款项汇总：`receipt_cents`、`refund_cents`、`net_received_cents`；
+  余额 `balance_cents = net_cents - net_received_cents`，正数可收、负数可退。
+- 对账 `delta` 与 `changes[]`：`attendance_corrected` / `attendance_withdrawn` /
+  `attendance_added` / `stage_confirmation_changed` / `price_changed`，均带账单时与当前的
+  区间/revision 对照及关联 `group_key`。
+
 ## 求解器说明
 
 `scheduler.py` 使用确定性的回溯 CSP 搜索：
@@ -342,7 +515,9 @@ curl -X POST http://127.0.0.1:8080/api/demo/seed \
 - `Service` 内使用可重入锁串行化状态变更；
 - 每个提交后的状态通过临时文件 + `os.replace` 原子写入 JSON；
 - 门事件、课程事件、实际阶段、报告、系数变更、违规记录和方案均保留在状态文件；
-- `request_id` / `Idempotency-Key` 用于并发重试去重；
+- 课费结算的账期、家庭/学员/报名/单价、出勤组及更正历史、原账单快照、收退款与
+  计费审计事件同样保存在状态文件（`billing_*` 键），重启后可继续办账；
+- `request_id` / `Idempotency-Key` 用于并发重试去重（计费写操作强制携带业务请求号）；
 - 门版本号支持 `expected_version` 乐观冲突检测。
 
 ## 安全边界
