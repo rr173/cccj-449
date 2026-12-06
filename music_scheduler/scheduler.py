@@ -7,6 +7,8 @@ from typing import Any
 
 from .acoustic import AcousticModel, analyze_schedule
 from .errors import ApiError
+from .logistics import (EquipmentSearchLimitReached, assign_equipment,
+                        equipment_availability, phase_mobile_type)
 from .rational_utils import parse_int
 
 MAX_SEARCH_NODES = 300_000
@@ -263,6 +265,8 @@ def _check_candidate(state: dict[str, Any], model: AcousticModel,
 
 def _static_reasons(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
     reasons: list[dict[str, Any]] = []
+    available_units, excluded_units = equipment_availability(state, now)
+    available_types = {str(u["equipment_type"]) for u in available_units}
     for course in state.get("courses", {}).values():
         if course.get("status") != "accepted" or course.get("runtime_state") == "ended":
             continue
@@ -270,6 +274,19 @@ def _static_reasons(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
         rooms = _room_domain(state, course)
         for index, phase in enumerate(course.get("phases") or []):
             if str(index) in actuals:
+                continue
+            mobile_need = phase_mobile_type(phase)
+            if mobile_need and mobile_need not in available_types:
+                reasons.append({
+                    "code": "NO_USABLE_MOBILE_EQUIPMENT",
+                    "message": (f"course {course['id']} phase {index} needs a mobile "
+                                f"{mobile_need!r} unit but none is available for "
+                                f"planning (fixed room equipment cannot substitute)"),
+                    "course_id": course["id"], "phase_index": index,
+                    "mobile_equipment_type": mobile_need,
+                    "excluded_equipment": [e for e in excluded_units
+                                           if e["equipment_type"] == mobile_need],
+                })
                 continue
             if not rooms:
                 reasons.append({
@@ -472,9 +489,11 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
             "status": "infeasible",
             "now": now,
             "search_nodes": 0,
+            "search_exhausted": True,
             "reasons": static_reasons,
             "static_reasons": static_reasons,
             "dead_end_diagnostics": [],
+            "equipment_diagnostics": [],
             "existing_violations": existing_violations,
             "relocation_advice": advice,
             "required_relocations": [a for a in advice if a["required"]],
@@ -482,17 +501,56 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
 
     assignment: dict[str, dict[str, Any]] = {}
     dead_ends: list[dict[str, Any]] = []
+    equipment_dead_ends: list[dict[str, Any]] = []
     nodes = 0
+
+    equipment_variables = [v for v in variables if phase_mobile_type(v.phase)]
+    needs_equipment = bool(equipment_variables)
+
+    def build_demands(solution_assignment: dict[str, dict[str, Any]]
+                      ) -> list[dict[str, Any]]:
+        demands: list[dict[str, Any]] = []
+        for variable in equipment_variables:
+            candidate = solution_assignment[variable.var_id]
+            demands.append({
+                "course_id": str(variable.course["id"]),
+                "phase_index": variable.phase_index,
+                "equipment_type": phase_mobile_type(variable.phase),
+                "room_id": str(candidate["room_id"]),
+                "start": int(candidate["start"]),
+                "end": int(candidate["end"]),
+            })
+        return demands
+
     if not variables:
-        solution: dict[str, dict[str, Any]] = {}
+        solution: dict[str, Any] = {"room_assignment": {},
+                                    "equipment_assignments": [], "deliveries": []}
     else:
-        def dfs() -> dict[str, dict[str, Any]] | None:
+        def dfs() -> dict[str, Any] | None:
             nonlocal nodes
             nodes += 1
             if nodes > MAX_SEARCH_NODES:
                 raise SearchLimitReached(f"search exceeded {MAX_SEARCH_NODES} nodes")
             if len(assignment) == len(variables):
-                return dict(assignment)
+                if not needs_equipment:
+                    return {"room_assignment": dict(assignment),
+                            "equipment_assignments": [], "deliveries": []}
+                # A room/time solution is only executable when the physical
+                # equipment chain (uses + deliveries) also closes.  Otherwise
+                # keep backtracking instead of declaring the joint problem
+                # infeasible on the basis of one acoustically valid layout.
+                try:
+                    eq_assignments, eq_deliveries, diagnostics = assign_equipment(
+                        state, now, build_demands(assignment))
+                except EquipmentSearchLimitReached as exc:
+                    raise SearchLimitReached(str(exc)) from exc
+                if eq_assignments is None:
+                    if len(equipment_dead_ends) < 8:
+                        equipment_dead_ends.append(diagnostics)
+                    return None
+                return {"room_assignment": dict(assignment),
+                        "equipment_assignments": eq_assignments,
+                        "deliveries": eq_deliveries}
 
             choices: list[tuple[int, _Variable, list[dict[str, Any]]]] = []
             for variable in variables:
@@ -526,6 +584,8 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
                 "status": "infeasible",
                 "now": now,
                 "search_nodes": nodes,
+                # The node budget ran out: unsolvability is NOT proven.
+                "search_exhausted": False,
                 "reasons": [{
                     "code": "SEARCH_LIMIT_REACHED",
                     "message": str(exc),
@@ -533,6 +593,7 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
                 }],
                 "static_reasons": static_reasons,
                 "dead_end_diagnostics": dead_ends[-5:],
+                "equipment_diagnostics": equipment_dead_ends[-3:],
                 "existing_violations": existing_violations,
                 "relocation_advice": advice,
                 "required_relocations": [a for a in advice if a["required"]],
@@ -558,29 +619,50 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
         # If no diagnostic was collected but search exhausted, provide a generic
         # joint-constraint reason rather than an empty failure.
         reasons = list(reason_map.values())
+        if equipment_dead_ends:
+            blocked = []
+            for diagnostics in equipment_dead_ends[-3:]:
+                demand = diagnostics.get("blocked_demand") or {}
+                blocked.append({
+                    "course_id": demand.get("course_id"),
+                    "phase_index": demand.get("phase_index"),
+                    "mobile_equipment_type": demand.get("equipment_type"),
+                    "room_id": demand.get("room_id"),
+                    "start": demand.get("start"),
+                    "end": demand.get("end"),
+                    "unit_failures": diagnostics.get("unit_failures", [])[:5],
+                    "excluded_equipment": diagnostics.get("excluded_equipment", []),
+                })
+            reasons.append({
+                "code": "EQUIPMENT_ASSIGNMENT_FAILED",
+                "message": ("acoustically feasible room schedules exist, but no "
+                            "physical mobile-equipment chain (uses plus deliveries) "
+                            "covers the blocked stage(s)"),
+                "blocked_demands": blocked,
+            })
         if not reasons:
             reasons.append({
                 "code": "NO_JOINT_FEASIBLE_SCHEDULE",
                 "message": "No combination of rooms and minute slots satisfies all courses and noise limits.",
             })
-        solution_by_key = {
-            (str(cand["course_id"]), int(cand["phase_index"])): cand
-            for cand in solution.values()
-        } if solution else None
-        advice = build_relocation_advice(state, now, fixed, solution_by_key)
+        advice = build_relocation_advice(state, now, fixed, None)
         return {
             "status": "infeasible",
             "now": now,
             "search_nodes": nodes if variables else 0,
+            # The search space was fully explored: unsolvability is proven.
+            "search_exhausted": True,
             "reasons": reasons,
             "static_reasons": static_reasons,
             "dead_end_diagnostics": dead_ends[-5:],
+            "equipment_diagnostics": equipment_dead_ends[-3:],
             "existing_violations": existing_violations,
             "relocation_advice": advice,
             "required_relocations": [a for a in advice if a["required"]],
         }
 
-    planned_segments = list(solution.values())
+    room_solution = solution["room_assignment"]
+    planned_segments = list(room_solution.values())
     final_check = analyze_schedule(
         fixed, planned_segments, model, extra_boundaries=model.timeline_boundaries())
     if not final_check["ok"]:
@@ -619,8 +701,13 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
             "station_id": actual.get("station_id"),
         })
 
+    equipment_by_key = {
+        (str(item["course_id"]), int(item["phase_index"])): str(item["equipment_id"])
+        for item in solution["equipment_assignments"]
+    }
+
     for variable in variables:
-        candidate = solution[variable.var_id]
+        candidate = room_solution[variable.var_id]
         assignment_id = f"ASG-{len(assignments) + 1:04d}-{variable.var_id.replace(':', '-')}"
         course = variable.course
         previous_index = variable.phase_index - 1
@@ -636,6 +723,7 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
             required_gap = transition_minutes_between(
                 state, course, previous_index, previous["room_id"], candidate["room_id"]) or 0
             actual_gap = int(candidate["start"]) - int(previous["end"])
+        mobile_need = phase_mobile_type(variable.phase)
         assignments.append({
             "assignment_id": assignment_id,
             "course_id": course["id"],
@@ -655,15 +743,56 @@ def solve_schedule(state: dict[str, Any], now: int) -> dict[str, Any]:
             "boundary_transition_allowed": bool(
                 course["phases"][variable.phase_index - 1].get("transition_allowed", False)
             ) if variable.phase_index > 0 else None,
+            "mobile_equipment_type": mobile_need,
+            "equipment_id": equipment_by_key.get((course["id"], variable.phase_index)),
         })
 
     assignments.sort(key=lambda a: (int(a["start"]), str(a["course_id"]), int(a["phase_index"])))
+
+    # In-progress actual uses keep their confirmed unit so the plan output
+    # shows the full equipment picture alongside the new planned assignments.
+    equipment_assignments: list[dict[str, Any]] = []
+    for course_id, actuals in state.get("phase_actuals", {}).items():
+        course = state.get("courses", {}).get(str(course_id), {})
+        phases = course.get("phases") or []
+        for index_text, actual in actuals.items():
+            if not actual.get("equipment_id") or actual.get("ended_at") is not None:
+                continue
+            index = int(index_text)
+            phase = phases[index] if 0 <= index < len(phases) else {}
+            equipment_assignments.append({
+                "course_id": str(course_id),
+                "phase_index": index,
+                "equipment_id": str(actual["equipment_id"]),
+                "equipment_type": phase_mobile_type(phase),
+                "room_id": str(actual["room_id"]),
+                "start": int(actual["started_at"]),
+                "end": int(actual.get("expected_end", actual["started_at"])),
+                "state": "actual",
+            })
+    for item in solution["equipment_assignments"]:
+        equipment_assignments.append({
+            "course_id": str(item["course_id"]),
+            "phase_index": int(item["phase_index"]),
+            "equipment_id": str(item["equipment_id"]),
+            "equipment_type": item.get("equipment_type"),
+            "room_id": str(item["room_id"]),
+            "start": int(item["start"]),
+            "end": int(item["end"]),
+            "state": "planned",
+        })
+    equipment_assignments.sort(key=lambda e: (int(e["start"]), str(e["course_id"]),
+                                              int(e["phase_index"])))
 
     return {
         "status": "executable",
         "now": now,
         "search_nodes": nodes,
         "assignments": assignments,
+        "equipment_assignments": equipment_assignments,
+        # Planned delivery legs between consecutive uses of one unit.  The
+        # service turns them into persistently numbered delivery orders.
+        "deliveries": solution["deliveries"],
         "noise_check": {
             "ok": True,
             "existing_violations": final_check["existing_violations"],

@@ -46,6 +46,15 @@ API_CATALOG = {
         "GET /api/plans/{plan_id}",
         "POST /api/plans/{plan_id}/validate",
         "GET /api/relocations/required",
+        # Mobile equipment logistics (music_scheduler/logistics.py)
+        "GET/POST /api/equipment",
+        "GET /api/equipment/{equipment_id}",
+        "GET/POST /api/transport-routes",
+        "GET /api/deliveries (?status=&equipment_id=&plan_id=)",
+        "GET /api/deliveries/current",
+        "GET /api/deliveries/{delivery_id}",
+        "POST /api/deliveries/{delivery_id}/depart (alias: /dispatch)",
+        "POST /api/deliveries/{delivery_id}/sign (alias: /receive)",
         # Semester fee settlement (music_scheduler/billing.py)
         "GET  /api/billing",
         "GET/POST /api/billing/periods",
@@ -67,6 +76,12 @@ API_CATALOG = {
     ],
     "time_model": "All minute fields are integer minutes; use /api/clock for deterministic simulation.",
     "noise_model": "Energy levels are integers; directed transfer coefficients are exact rationals.",
+    "logistics_model": (
+        "Mobile equipment units are assigned per phase by the joint solver; "
+        "deliveries chain one unit's uses along registered directed transport "
+        "routes. Dispatched deliveries sign off with their original id and "
+        "destination; un-dispatched instructions are replaced by replans."
+    ),
     "billing_model": (
         "Integer fen; half-open [start,end) minutes; family subsidy allocated "
         "semester-wide in (start,course,phase,student) order; one immutable "
@@ -186,7 +201,7 @@ def dispatch(service: Service, method: str, path: str,
             "courses", "classes", "rooms", "doors", "plans", "schedule",
             "scheduling", "compliance-reports", "reports", "violations",
             "clock", "demo", "acoustic-links", "room-pairs", "relocations",
-            "solve", "billing",
+            "solve", "billing", "equipment", "deliveries", "transport-routes",
         }:
             path = "/api" + path
 
@@ -340,6 +355,36 @@ def dispatch(service: Service, method: str, path: str,
             "relocation_advice": plan.get("relocation_advice", []),
             "existing_violations": plan.get("existing_violations", []),
         }
+
+    # ------------------------------------- mobile equipment logistics
+    if path == "/api/equipment":
+        if method == "GET":
+            return {"ok": True, "equipment": service.list_equipment()}
+        if method == "POST":
+            return {"ok": True, "equipment": service.create_equipment(payload)}
+    match = re.fullmatch(r"/api/equipment/([^/]+)", path)
+    if match and method == "GET":
+        return {"ok": True, "equipment": service.get_equipment(match.group(1))}
+
+    if path == "/api/transport-routes":
+        if method == "GET":
+            return {"ok": True, "transport_routes": service.list_transport_routes()}
+        if method == "POST":
+            return service.upsert_transport_route(payload)
+
+    if path == "/api/deliveries/current" and method == "GET":
+        return service.current_instructions()
+    if path == "/api/deliveries" and method == "GET":
+        return service.list_deliveries(query)
+    match = re.fullmatch(r"/api/deliveries/([^/]+)/(?:depart|dispatch)", path)
+    if match and method == "POST":
+        return service.depart_delivery(match.group(1), payload)
+    match = re.fullmatch(r"/api/deliveries/([^/]+)/(?:sign|receive)", path)
+    if match and method == "POST":
+        return service.sign_delivery(match.group(1), payload)
+    match = re.fullmatch(r"/api/deliveries/([^/]+)", path)
+    if match and method == "GET":
+        return service.get_delivery(match.group(1))
 
     # ------------------------------------------------- billing / settlement
     if path == "/api/billing" and method == "GET":

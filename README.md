@@ -8,6 +8,9 @@
 - 锚定值班员已确认的实际开课、转场、下课记录；
 - 在教室管理员提交新实测隔音报告后，作废旧的未开始排法、保留并展示既有违规时段；
 - 返回可执行新方案，或返回无方案原因、需要换房的正在进行课程与候选房间；
+- **移动器材（电钢琴）配送**：器材编号/类型/初始教室登记，有向搬运路线，
+  练习阶段注明移动器材需求，联合排法给出每件器材的使用链与配送单，
+  现场按当前指令出发确认/签收，开课确认锚定计划指定且已到房的器材；
 - **按学员实际练习分钟结算课费**：学期账期、固定单价与补助、老师在场区间整组登记/更正、
   家庭学期补助跨期再分配、每家庭每账期不可变原账单与当时依据、当前核定与费用变化对账、
   分次实收与引用原收款的原路退款及余额约束；
@@ -273,6 +276,82 @@ curl http://127.0.0.1:8080/api/plans/latest
 curl http://127.0.0.1:8080/api/plans/{plan_id}
 ```
 
+## 移动器材配送（电钢琴）
+
+中心购入可在教室间搬运的电钢琴后，排课服务在声学模型之上增加器材物流子系统
+（`music_scheduler/logistics.py`）。所有时间仍是整数分钟、左闭右开区间。
+
+### 复跑示例（推荐先跑）
+
+```bash
+cd /workspace
+python3 examples/logistics_demo.py
+# 或保留状态文件以便用 curl 复查：
+python3 examples/logistics_demo.py --state /tmp/logistics-demo-state.json
+```
+
+示例在进程内启动真实 HTTP 服务（临时状态、随机端口），用 HTTP 走完
+“原声学排法因配送时间调整 → 开课/下课确认 → 同一分钟发出配送 → 重新排课后
+按原编号原目的地签收 → 用该器材开课 → 逾期器材暂不纳入排法 → 转场间隙配送 →
+请求号幂等与重启续办”的完整故事，共 66 项断言，退出码 0 表示全部通过。
+对应测试在 `tests/test_logistics.py`。
+
+### 业务规则（与实现一一对应）
+
+1. **器材登记**：`POST /api/equipment` 登记每件器材的唯一编号、类型和初始所在教室；
+   器材运行时状态（`idle` 在某一教室 / `in_transit` 在途 / `in_use` 在用）只由
+   现场确认改变，排课求解从不改写它。
+2. **搬运路线**：`POST /api/transport-routes` 登记**有向**教室对的最短搬运分钟数；
+   未登记的跨房路线不可用于排法（同房间等待不需要路线）。重复登记同一方向即更新。
+3. **阶段器材需求**：课程阶段可注明 `mobile_equipment_type`。该需求只能由实物器材
+   满足——房间的固定设备清单（`equipment_types`）不能代替；没有注明的阶段按原规则
+   办理。课程的 `equipment_type`（固定设备要求）现在可省略，省略时房间域只按
+   可到达房间与其余既有约束过滤。
+4. **联合排法**：生成可执行排法时，求解器同时给出
+   - `equipment_assignments`：每个需器材阶段用哪一件（含在用阶段的实际锚点）；
+   - `deliveries`：使用之间需要执行的配送单（编号、起讫房间、计划出发/到达、
+     搬运分钟、服务的课程阶段）。
+   器材可以在房间等待；跨房必须有对应的已登记直接搬运时间；同一件在预计使用和
+   搬运期间不能另作他用；后一段承接前一段结束时所在房间。声学可行但配不出器材的
+   排法不会直接判无解——搜索会继续回溯，直到找到同时满足教室与器材条件的排法。
+   无法安排时 `reasons` 点名被挡住的阶段（`NO_USABLE_MOBILE_EQUIPMENT` /
+   `EQUIPMENT_ASSIGNMENT_FAILED` 及每件器材的失败原因）；`search_exhausted` 区分
+   “搜索耗尽已证实无解”与 `SEARCH_LIMIT_REACHED`（达到节点上限，尚未证实）。
+5. **配送执行**：
+   - 出发确认（`POST /api/deliveries/{id}/depart`）只能依据**仍可执行的当前指令**
+     （最新可执行方案中的未发出配送单），且器材当时空闲、确实在起点；
+   - 出发后器材进入在途；只有对这笔配送确认签收才算到达；
+   - 签收时间不得早于**实际出发 + 搬运分钟数**（否则 `DELIVERY_SIGN_TOO_EARLY`）；
+   - 重新排课替换所有未发出的指令（旧指令变为 `superseded`，再发出返回
+     `DELIVERY_INSTRUCTION_STALE`）；**已出发的配送仍按原编号和原目的地签收**；
+   - 计划可按尚未到期的预计到达/预计练习结束时间安排后续使用；到期仍未签收或
+     未结束的器材**暂不可纳入新排法**（查询中 `overdue=true`），确认事实后恢复。
+6. **开课与转场**：实际开课或转场开始新阶段时，必须确认使用**计划指定且已到房的
+   空闲器材**（`EQUIPMENT_PLAN_MISMATCH` / `EQUIPMENT_NOT_IDLE` /
+   `EQUIPMENT_NOT_IN_ROOM` / `NO_CURRENT_EQUIPMENT_ASSIGNMENT`）。阶段结束才释放
+   器材。值班员可以先确认上一阶段实际结束（`confirm-end` 带
+   `"end_phase_only": true`，课程不结束），在转场间隙办理配送，再用
+   `confirm-transition` 确认下一阶段到房。课时结算继续使用实际阶段起止，不受影响。
+7. **器材动作时间**：器材的现场动作按该件的确认时间向前登记
+   （`EQUIPMENT_ACTION_REGRESSES` 拒绝倒退）；同一分钟可先结束使用或签收，
+   再发生下一次动作（先释放、后出发可以同分钟）。
+8. **并发与请求号**：排课发布、配送和开课确认共用同一把可重入锁与同一份原子
+   JSON 状态——两处不会同时取得同一件器材，旧方案也不会覆盖已确认的状态。
+   涉及器材的现场操作带 `request_id`（或 `Idempotency-Key` 头）支持重送：
+   同号同内容返回首次成功结果，同号换内容返回 `409 IDEMPOTENCY_KEY_REUSED`，
+   幂等记录持久化，重启后仍可继续办理。
+
+### 器材 HTTP 路由
+
+见上文“主要 HTTP 路由”表中的 `/api/equipment`、`/api/transport-routes`、
+`/api/deliveries` 各条。典型查询：
+
+```bash
+curl http://127.0.0.1:8080/api/deliveries/current        # 当前可执行指令 + 在途配送
+curl http://127.0.0.1:8080/api/equipment/EP-1            # 器材位置/占用/逾期/事件流
+curl "http://127.0.0.1:8080/api/deliveries?equipment_id=EP-1"  # 该件配送台账
+```
+
 ## 内置演示模型
 
 ```bash
@@ -316,6 +395,14 @@ curl -X POST http://127.0.0.1:8080/api/demo/seed \
 | GET | `/api/plans/{id}` | 方案详情 |
 | POST | `/api/plans/{id}/validate` | 用当前模型重新校验旧方案 |
 | GET | `/api/relocations/required` | 最新方案中的换房事项 |
+| GET/POST | `/api/equipment` | 移动器材列表（含位置/占用）/登记器材 |
+| GET | `/api/equipment/{id}` | 器材详情：状态、当前配送/使用、事件流 |
+| GET/POST | `/api/transport-routes` | 有向搬运路线列表/登记（重复登记即更新分钟数） |
+| GET | `/api/deliveries` | 配送台账（`?status=&equipment_id=&plan_id=`） |
+| GET | `/api/deliveries/current` | 当前可执行指令 + 在途配送 |
+| GET | `/api/deliveries/{id}` | 配送单详情 |
+| POST | `/api/deliveries/{id}/depart` | 出发确认（别名 `/dispatch`） |
+| POST | `/api/deliveries/{id}/sign` | 签收确认（别名 `/receive`） |
 
 实际确认还有 `/api/classes/{id}/start|transition|end` 别名，以及
 `/api/courses/{id}/start|transition|end` 别名。
@@ -504,10 +591,14 @@ curl ... "/api/billing/assessment?family_id=F-WANG"
    - 房间同一时间唯一占用；
    - 精确有理噪声和；
    - 固定实际违规基线，避免新安排增加既有违规；
-6. 找到第一个完整可行解后返回；搜索耗尽时聚合所有候选失败原因和换房建议。
+6. 对含移动器材需求的阶段，完整的房间/时间解还要通过
+   `logistics.assign_equipment` 的器材链校验（实物分配 + 配送衔接）；
+   配不出器材时继续回溯下一个声学可行解，而不是直接判无解；
+7. 找到第一个完整可行解后返回；搜索耗尽时聚合所有候选失败原因和换房建议。
 
 搜索有节点上限保护；正常的小型本地楼层模型会在很少节点内完成。若触发上限，
-接口会返回 `SEARCH_LIMIT_REACHED` 而不是伪装成可行方案。
+接口会返回 `SEARCH_LIMIT_REACHED`（`search_exhausted=false`，尚未证实无解）
+而不是伪装成可行方案。
 
 ## 并发与持久化
 
@@ -515,6 +606,9 @@ curl ... "/api/billing/assessment?family_id=F-WANG"
 - `Service` 内使用可重入锁串行化状态变更；
 - 每个提交后的状态通过临时文件 + `os.replace` 原子写入 JSON；
 - 门事件、课程事件、实际阶段、报告、系数变更、违规记录和方案均保留在状态文件；
+- 移动器材的登记、搬运路线、配送单（含出发/签收事实）与器材事件流同样保存在
+  状态文件（`equipment`、`transport_routes`、`deliveries`、`equipment_events` 键），
+  重启后可继续办理配送与开课确认；
 - 课费结算的账期、家庭/学员/报名/单价、出勤组及更正历史、原账单快照、收退款与
   计费审计事件同样保存在状态文件（`billing_*` 键），重启后可继续办账；
 - `request_id` / `Idempotency-Key` 用于并发重试去重（计费写操作强制携带业务请求号）；
